@@ -1,0 +1,17 @@
+{
+  "name": "gamewall-host",
+  "version": "0.2.0",
+  "description": "GameWall wall software: draws the screens, runs the Day Planner and serves the local remote. Linux and Windows.",
+  "private": true,
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "github:castlabs/electron-releases#v45.2.1+wvcus"
+  }
+}

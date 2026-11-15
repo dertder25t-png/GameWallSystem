@@ -65,6 +65,10 @@
     pinnedTeams: loadJsonArray('gamewall_pinned_teams'),
     lastScreenByTeam: loadJsonObject('gamewall_last_screen_by_team'),
     dayPlanner: loadDayPlanner(),
+    // What the wall's planner has done today (written only by the wall).
+    plannerRuntime: {},
+    // What the connected wall software can do; null until it has told us.
+    hostInfo: null,
     actionHistory: loadJsonArray('gamewall_action_history'),
     wallStateRevision: 0,
     selectedSlotForStats: null,
@@ -241,16 +245,20 @@
     } catch (_) { return {}; }
   }
 
+  // Returns a usable plan (defaults filled in), or null if `v` isn't a plan at all.
+  function normalizeDayPlanner(v) {
+    if (!v || typeof v !== 'object' || !Array.isArray(v.blocks)) return null;
+    if (!v.otPolicy) v.otPolicy = 'wait';
+    if (!v.otGraceMinutes) v.otGraceMinutes = 20;
+    if (!v.manualOverridePrecedence) v.manualOverridePrecedence = 'keepUntilNextBlock';
+    if (!v.missingGameFallback) v.missingGameFallback = 'autoSubstitute';
+    return v;
+  }
+
   function loadDayPlanner() {
     try {
-      const v = JSON.parse(localStorage.getItem('gamewall_day_planner') || '{}');
-      if (v && Array.isArray(v.blocks)) {
-        if (!v.otPolicy) v.otPolicy = 'wait';
-        if (!v.otGraceMinutes) v.otGraceMinutes = 20;
-        if (!v.manualOverridePrecedence) v.manualOverridePrecedence = 'keepUntilNextBlock';
-        if (!v.missingGameFallback) v.missingGameFallback = 'autoSubstitute';
-        return v;
-      }
+      const saved = normalizeDayPlanner(JSON.parse(localStorage.getItem('gamewall_day_planner') || '{}'));
+      if (saved) return saved;
     } catch (_) {}
     return {
       enabled: false,
@@ -273,8 +281,7 @@
             { type: 'auto', value: '' },
             { type: 'auto', value: '' },
             { type: 'auto', value: '' }
-          ],
-          executedDate: null
+          ]
         },
         {
           id: 'block-afternoon',
@@ -286,8 +293,7 @@
             { type: 'auto', value: '' },
             { type: 'auto', value: '' },
             { type: 'auto', value: '' }
-          ],
-          executedDate: null
+          ]
         },
         {
           id: 'block-primetime',
@@ -300,11 +306,190 @@
             { type: 'auto', value: '' },
             { type: 'auto', value: '' },
             { type: 'auto', value: '' }
-          ],
-          executedDate: null
+          ]
         }
       ]
     };
+  }
+
+  // ---------------- Shared settings: the same on every device ----------------
+  // The Day Planner, saved layouts, presets, pinned teams, custom games and
+  // subscriptions are ONE shared set, not a private copy per browser. The wall keeps
+  // the master copy, plus a cloud copy so phones can read and edit it while the wall
+  // computer is off. localStorage is only this device's offline cache.
+  // Every setting carries the time it last changed; the newest change wins everywhere.
+  const isPlainObject = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  const SHARED = {
+    dayPlanner: { store: 'gamewall_day_planner', get: () => state.dayPlanner,
+      set: v => { state.dayPlanner = normalizeDayPlanner(v) || state.dayPlanner; } },
+    customLayouts: { store: 'gamewall_custom_layouts', get: () => state.customLayoutPresets,
+      set: v => { state.customLayoutPresets = isPlainObject(v) ? v : {}; } },
+    presets: { store: 'gamewall_presets', get: () => state.presets,
+      set: v => { state.presets = isPlainObject(v) ? v : {}; } },
+    pinnedTeams: { store: 'gamewall_pinned_teams', get: () => state.pinnedTeams,
+      set: v => { state.pinnedTeams = Array.isArray(v) ? v : []; } },
+    customGames: { store: 'gamewall_custom_games', get: () => state.customGames,
+      set: v => { state.customGames = Array.isArray(v) ? v : []; } },
+    subscriptions: { store: 'gamewall_subscriptions', get: () => state.subscriptions,
+      set: v => { state.subscriptions = Array.isArray(v) ? v : []; } },
+    customServices: { store: 'gamewall_custom_services', get: () => state.customServices,
+      set: v => { state.customServices = isPlainObject(v) ? v : {}; } },
+    signedInServices: { store: 'gamewall_signed_in_services', get: () => state.signedInServices,
+      set: v => { state.signedInServices = Array.isArray(v) ? v : []; } },
+    lastScreenByTeam: { store: 'gamewall_last_screen_by_team', get: () => state.lastScreenByTeam,
+      set: v => { state.lastScreenByTeam = isPlainObject(v) ? v : {}; } },
+  };
+
+  // Bookkeeping for the wall these settings belong to: when each setting last changed
+  // there (times), and which ones were changed here but not delivered yet (dirty).
+  const sharedClientId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  const sharedInFlight = {};
+  let sharedBook = { scope: '', times: {}, dirty: [] };
+  try {
+    const saved = JSON.parse(localStorage.getItem('gamewall_shared_book') || 'null');
+    if (isPlainObject(saved) && isPlainObject(saved.times) && Array.isArray(saved.dirty)) sharedBook = saved;
+  } catch (_) {}
+  let pendingPlanner = null; // a newer plan that arrived while the planner was open
+  let markSharedReady = () => {};
+  const sharedReady = new Promise(resolve => { markSharedReady = resolve; setTimeout(resolve, 4000); });
+
+  function saveSharedBook() {
+    try { localStorage.setItem('gamewall_shared_book', JSON.stringify(sharedBook)); } catch (_) {}
+  }
+
+  // Timestamps from one wall mean nothing for another: start over when the wall changes.
+  function useSharedScope() {
+    const scope = CLOUD ? `cloud:${CLOUD.getStatus().deviceId || ''}` : `lan:${state.pcIp}`;
+    if (sharedBook.scope !== scope) sharedBook = { scope, times: {}, dirty: [] };
+  }
+
+  // Call after changing one of the settings above: caches it here and sends it on.
+  function saveShared(key) {
+    const def = SHARED[key];
+    try { localStorage.setItem(def.store, JSON.stringify(def.get())); } catch (_) {}
+    useSharedScope();
+    if (!sharedBook.dirty.includes(key)) sharedBook.dirty.push(key);
+    saveSharedBook();
+    pushShared([key]);
+    notifyChange();
+  }
+
+  function sharedDelivered(key, time) {
+    sharedInFlight[key] = Math.max(0, (sharedInFlight[key] || 0) - 1);
+    if (sharedInFlight[key] > 0) return; // a newer change of ours is still on its way
+    if (Number.isFinite(time)) sharedBook.times[key] = Math.max(sharedBook.times[key] || 0, time);
+    sharedBook.dirty = sharedBook.dirty.filter(k => k !== key);
+    saveSharedBook();
+  }
+
+  function pushShared(keys) {
+    if (CLOUD) {
+      if (!CLOUD.isPaired()) return; // stays dirty; sent once this device is paired
+      const patch = Object.fromEntries(keys.map(key => [key, SHARED[key].get()]));
+      keys.forEach(key => { sharedInFlight[key] = (sharedInFlight[key] || 0) + 1; });
+      CLOUD.sharedSet(patch)
+        .then(entries => keys.forEach(key => sharedDelivered(key, entries?.[key]?.t)))
+        .catch(() => keys.forEach(key => { sharedInFlight[key] = Math.max(0, (sharedInFlight[key] || 0) - 1); }));
+    } else if (state.ws && state.wsConnected) {
+      for (const key of keys) {
+        sharedInFlight[key] = (sharedInFlight[key] || 0) + 1;
+        sendCommand({ action: 'sharedSet', key, value: SHARED[key].get(), origin: sharedClientId });
+      }
+    }
+  }
+
+  function renderShared(key) {
+    if (key === 'dayPlanner') updatePlannerBadge();
+    if (key === 'customLayouts') renderCustomPresetsSelect();
+    if (key === 'presets') renderPresetPicker();
+    if (key === 'pinnedTeams') {
+      el.pinnedTeamsInput.value = state.pinnedTeams.join(', ');
+      renderPinnedTeamsTags();
+    }
+    if (key === 'subscriptions' || key === 'customServices' || key === 'signedInServices') renderSubscriptionOptions();
+    if (key !== 'dayPlanner' && key !== 'presets' && key !== 'customLayouts' && key !== 'lastScreenByTeam') {
+      renderSchedule();
+      renderTicker();
+    }
+  }
+
+  // Settings arriving from the wall or the cloud copy. `full` = the whole set (sent
+  // when we connect), otherwise just the settings that changed.
+  function applyShared(entries, full) {
+    if (!isPlainObject(entries)) return;
+    useSharedScope();
+    let changed = false;
+    for (const [key, entry] of Object.entries(entries)) {
+      if (!entry || !Number.isFinite(entry.t)) continue;
+      if ((sharedBook.times[key] || 0) >= entry.t) continue;
+      if (key === 'plannerRuntime') {
+        state.plannerRuntime = isPlainObject(entry.v) ? entry.v : {};
+        sharedBook.times[key] = entry.t;
+        refreshPlannerActiveMarks();
+        continue;
+      }
+      const def = SHARED[key];
+      if (!def || sharedInFlight[key] > 0) continue; // ours is newer and on its way
+      if (JSON.stringify(entry.v) === JSON.stringify(def.get())) {
+        sharedBook.times[key] = entry.t;
+        sharedBook.dirty = sharedBook.dirty.filter(k => k !== key);
+        continue;
+      }
+      // Changed here while out of touch: ours goes out below instead.
+      if (full && sharedBook.dirty.includes(key)) continue;
+      // Don't swap the plan out from under someone who is editing it.
+      if (key === 'dayPlanner' && el.dayPlannerModal && !el.dayPlannerModal.hidden) { pendingPlanner = entry; continue; }
+      def.set(entry.v);
+      try { localStorage.setItem(def.store, JSON.stringify(def.get())); } catch (_) {}
+      sharedBook.times[key] = entry.t;
+      sharedBook.dirty = sharedBook.dirty.filter(k => k !== key);
+      renderShared(key);
+      changed = true;
+    }
+    if (full) {
+      // Send what was changed here while out of touch, and anything this device has
+      // from before settings were shared that the wall doesn't have yet.
+      const send = Object.keys(SHARED).filter(key => !(sharedInFlight[key] > 0) && (sharedBook.dirty.includes(key)
+        || (!entries[key] && localStorage.getItem(SHARED[key].store) !== null)));
+      if (send.length) pushShared(send);
+      markSharedReady();
+    }
+    saveSharedBook();
+    if (changed) notifyChange();
+  }
+
+  // A phone that was asleep may have missed changes: catch up when the page comes back.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') fetchSharedFromCloud();
+  });
+
+  function fetchSharedFromCloud() {
+    if (!CLOUD || !CLOUD.isPaired()) return;
+    CLOUD.sharedGet().then(doc => applyShared(doc, true)).catch(() => {});
+  }
+
+  // Something the wall did on its own (Day Planner slate change, auto-switch): show
+  // it, and add it to this device's Undo history.
+  function handleNotice(notice) {
+    showToast(String(notice.title || 'GameWall'), String(notice.message || ''), Boolean(notice.live), 8000);
+    const history = notice.history;
+    if (!isPlainObject(history) || !isPlainObject(history.before) || !Array.isArray(history.before.slots)) return;
+    state.actionHistory.unshift({
+      id: 'act-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
+      type: String(history.type || 'wall'),
+      description: String(history.description || notice.title || 'Wall change'),
+      timestamp: Date.now(),
+      before: history.before,
+      after: null,
+    });
+    if (state.actionHistory.length > 40) state.actionHistory.length = 40;
+    localStorage.setItem('gamewall_action_history', JSON.stringify(state.actionHistory));
+    updateHistoryUI();
+  }
+
+  // False only when the connected wall has told us it is too old to run the planner.
+  function wallRunsPlanner() {
+    return !state.hostInfo || state.hostInfo.planner === true;
   }
 
   function showToast(title, message, isLive = false, timeout = 8000, onUndo = null) {
@@ -532,7 +717,7 @@
     } else {
       state.pinnedTeams.push(clean);
     }
-    localStorage.setItem('gamewall_pinned_teams', JSON.stringify(state.pinnedTeams));
+    saveShared('pinnedTeams');
     el.pinnedTeamsInput.value = state.pinnedTeams.join(', ');
     renderPinnedTeamsTags();
     renderSchedule();
@@ -558,7 +743,7 @@
   el.pinnedTeamsInput.value = state.pinnedTeams.join(', ');
   el.pinnedTeamsSave.addEventListener('click', () => {
     state.pinnedTeams = el.pinnedTeamsInput.value.split(',').map(team => team.trim()).filter(Boolean);
-    localStorage.setItem('gamewall_pinned_teams', JSON.stringify(state.pinnedTeams));
+    saveShared('pinnedTeams');
     renderPinnedTeamsTags();
     renderSchedule();
     renderTicker();
@@ -725,7 +910,7 @@
     const name = window.prompt('Name this layout');
     if (!name?.trim()) return;
     state.presets[name.trim()] = snapshotSlots();
-    localStorage.setItem('gamewall_presets', JSON.stringify(state.presets));
+    saveShared('presets');
     renderPresetPicker();
     el.presetPicker.value = name.trim();
     el.applyPresetBtn.disabled = false;
@@ -876,11 +1061,11 @@
     // Mark as signed in and subscribed
     if (!state.signedInServices.includes(serviceId)) {
       state.signedInServices.push(serviceId);
-      localStorage.setItem('gamewall_signed_in_services', JSON.stringify(state.signedInServices));
+      saveShared('signedInServices');
     }
     if (!state.subscriptions.includes(serviceId)) {
       state.subscriptions.push(serviceId);
-      localStorage.setItem('gamewall_subscriptions', JSON.stringify(state.subscriptions));
+      saveShared('subscriptions');
     }
     renderSubscriptionOptions();
 
@@ -896,7 +1081,7 @@
     const idx = state.signedInServices.indexOf(serviceId);
     if (idx >= 0) state.signedInServices.splice(idx, 1);
     else state.signedInServices.push(serviceId);
-    localStorage.setItem('gamewall_signed_in_services', JSON.stringify(state.signedInServices));
+    saveShared('signedInServices');
     renderSubscriptionOptions();
   }
 
@@ -912,7 +1097,7 @@
         loginUrl: login || watch,
         defaultUrl: watch || login,
       };
-      localStorage.setItem('gamewall_custom_services', JSON.stringify(state.customServices));
+      saveShared('customServices');
       if (el.customServiceName) el.customServiceName.value = '';
       if (el.customServiceLogin) el.customServiceLogin.value = '';
       if (el.customServiceWatch) el.customServiceWatch.value = '';
@@ -933,7 +1118,7 @@
 
   function saveSubscriptions(serviceIds) {
     state.subscriptions = serviceIds;
-    localStorage.setItem('gamewall_subscriptions', JSON.stringify(serviceIds));
+    saveShared('subscriptions');
     closeSubscriptionsModal();
     renderSchedule();
     for (const slot of state.slots) {
@@ -963,6 +1148,8 @@
       el.subscriptionsError.hidden = false;
       el.subscriptionsError.textContent = 'Could not load subscription services. The generic schedule links will still work.';
     }
+    // Another device may already have chosen the services: wait for the shared settings.
+    await sharedReady;
     // Phones show a gentle "pick your services" card instead of a pop-up.
     if (localStorage.getItem('gamewall_subscriptions') === null && !document.documentElement.classList.contains('m-ui-early')) openSubscriptionsModal();
   }
@@ -977,7 +1164,8 @@
   }
 
   function saveCustomGames(list) {
-    localStorage.setItem('gamewall_custom_games', JSON.stringify(list));
+    state.customGames = list;
+    saveShared('customGames');
   }
 
   state.customGames = loadCustomGames();
@@ -1063,6 +1251,15 @@
         ? `${state.clients.length} remote${state.clients.length === 1 ? '' : 's'} connected: ${state.clients.join(', ')}`
         : '';
     }
+    if (message.type === 'shared') {
+      if (message.origin && message.origin === sharedClientId) {
+        // The wall confirming a change this page sent.
+        for (const [key, entry] of Object.entries(message.patch || {})) sharedDelivered(key, entry?.t);
+      } else {
+        applyShared(message.doc || message.patch, Boolean(message.doc));
+      }
+    }
+    if (message.type === 'notice') handleNotice(message);
     if (message.type === 'slotHealth' && Number.isInteger(message.slot)) {
       state.health[message.slot] = message.status || 'ok';
       renderSlots();
@@ -1070,14 +1267,20 @@
   }
 
   function connectCloud() {
+    // The shared settings come from the cloud copy, so they load (and can be edited)
+    // even while the wall computer is off.
+    fetchSharedFromCloud();
     CLOUD.connect({
       onOpen: () => {
         state.wsConnected = true;
         state.connectAttempts = 0;
         el.connState.textContent = 'connected';
         el.connState.className = 'conn-state conn-state--on';
+        // Opening the remote only asks the wall what it is showing. It never sends
+        // anything that changes the wall.
         sendCommand({ action: 'hello', name: localStorage.getItem('gamewall_device_name') || 'Unnamed remote' });
         sendCommand({ action: 'displays' });
+        fetchSharedFromCloud();
       },
       onMessage: handleIncoming,
       onClose: () => {
@@ -1091,6 +1294,9 @@
   function handleWallStateBroadcast(wsState) {
     if (!wsState) return;
     state.wallStateRevision = wsState.revision || state.wallStateRevision;
+    const hadHostInfo = state.hostInfo;
+    state.hostInfo = isPlainObject(wsState.host) ? wsState.host : {};
+    if (!hadHostInfo || hadHostInfo.planner !== state.hostInfo.planner) updatePlannerBadge();
 
     // Sync layout
     if (wsState.layout) {
@@ -1122,12 +1328,16 @@
           slot.volume = s.volume ?? 1.0;
           slot.health = s.health || 'ok';
           state.health[s.index] = s.health || 'ok';
-          if (s.gameId) slot.gameId = s.gameId;
-          if (s.lastUrl) slot.lastUrl = s.lastUrl;
-          if (s.lastLabel) slot.lastLabel = s.lastLabel;
-          if (s.lastNetwork) slot.lastNetwork = s.lastNetwork;
+          // The wall is the source of truth, including for what a screen last showed
+          // (it forgets a finished game an hour after it ended).
+          slot.gameId = s.gameId ?? null;
+          slot.lastUrl = s.lastUrl ?? null;
+          slot.lastLabel = s.lastLabel ?? null;
+          slot.lastNetwork = s.lastNetwork ?? null;
           if (s.lastGameJson) {
             try { slot.lastGame = JSON.parse(s.lastGameJson); } catch (_) {}
+          } else {
+            slot.lastGame = null;
           }
         }
       });
@@ -1141,6 +1351,8 @@
       state.ws = null;
       state.wsConnected = false;
       state.connectAttempts++;
+      // Shared-setting changes that were on their way are sent again after reconnecting.
+      for (const key of Object.keys(sharedInFlight)) sharedInFlight[key] = 0;
 
       // A previously saved address can become stale after the wall PC's
       // DHCP lease changes. If the remote was opened from the wall PC/LAN,
@@ -1704,8 +1916,12 @@
     slot.lastGame = game;
     slot.gameId = game.id;
     slot.manuallyAssigned = recordHistory;
-    for (const team of gameTeams(game)) state.lastScreenByTeam[team] = slotIndex;
-    localStorage.setItem('gamewall_last_screen_by_team', JSON.stringify(state.lastScreenByTeam));
+    let usualSlotChanged = false;
+    for (const team of gameTeams(game)) {
+      if (state.lastScreenByTeam[team] !== slotIndex) usualSlotChanged = true;
+      state.lastScreenByTeam[team] = slotIndex;
+    }
+    if (usualSlotChanged) saveShared('lastScreenByTeam');
     sendCommand({
       action: 'navigate',
       slot: slotIndex,
@@ -1827,7 +2043,7 @@
       const name = el.customPresetSelect.value;
       if (!name) return;
       delete state.customLayoutPresets[name];
-      localStorage.setItem('gamewall_custom_layouts', JSON.stringify(state.customLayoutPresets));
+      saveShared('customLayouts');
       renderCustomPresetsSelect();
       showToast('Preset Deleted', `Deleted preset "${name}".`);
     });
@@ -1843,7 +2059,7 @@
         width: Math.round(s.width * 1000) / 1000,
         height: Math.round(s.height * 1000) / 1000,
       }));
-      localStorage.setItem('gamewall_custom_layouts', JSON.stringify(state.customLayoutPresets));
+      saveShared('customLayouts');
       renderCustomPresetsSelect();
       el.customPresetSelect.value = name;
       el.loadCustomPresetBtn.disabled = false;
@@ -2090,6 +2306,13 @@
 
   function closeDayPlanner() {
     el.dayPlannerModal.hidden = true;
+    // A newer plan saved on another device while this one was open (ignored if this
+    // device just saved its own, which is newer still).
+    if (pendingPlanner) {
+      const entry = pendingPlanner;
+      pendingPlanner = null;
+      applyShared({ dayPlanner: entry }, false);
+    }
   }
 
   function updatePlannerBadge() {
@@ -2098,7 +2321,8 @@
     el.dayPlannerBadge.textContent = active ? 'Active' : 'Off';
     el.dayPlannerBadge.classList.toggle('active', active);
     if (el.plannerActiveStatus) {
-      el.plannerActiveStatus.textContent = active ? 'Auto-Pilot Running' : 'Auto-Pilot Inactive';
+      el.plannerActiveStatus.textContent = !wallRunsPlanner() ? 'Wall software too old for Auto-Pilot'
+        : active ? 'Auto-Pilot Running' : 'Auto-Pilot Inactive';
       el.plannerActiveStatus.className = `planner-status-badge ${active ? 'planner-status-badge--on' : 'planner-status-badge--off'}`;
     }
     if (el.plannerMasterToggle) {
@@ -2299,7 +2523,7 @@
   // list (so typing in an open planner is never interrupted).
   function refreshPlannerActiveMarks() {
     if (!el.plannerBlocksList) return;
-    const active = state.dayPlanner.activeBlock || null;
+    const active = state.plannerRuntime?.activeBlock || null;
     for (const card of el.plannerBlocksList.querySelectorAll('.planner-block-card')) {
       const isActive = Boolean(active && active.id === card.dataset.blockId);
       card.classList.toggle('active-block', isActive);
@@ -2324,29 +2548,17 @@
     }
   }
 
-  // Manual "Activate time slot": runs the same code the clock runs when the slot's
+  // Manual "Activate time slot": the wall runs the same code it runs when the slot's
   // start time arrives, then treats this slot as the current one until the next
-  // scheduled slot starts.
+  // scheduled slot starts. (The planner runs on the wall, never in this page, so
+  // opening the remote on another device can't change what is showing.)
   function activateDayPlanBlockNow(block) {
-    saveDayPlanner(); // apply any policy changes made in the open planner first
-    const now = new Date();
-    const todayStr = now.toDateString();
-    const nowMinutes = now.getHours() * 60 + now.getMinutes();
-    const target = plannerBlockMinutes(block);
-
-    // Slots whose start time has already passed count as done for today, so the
-    // clock can't fire an older slot over this one on its next tick.
-    const blocks = state.dayPlanner.blocks || [];
-    const laterSlotFirst = blocks.some(b => b !== block && b.executedDate !== todayStr
-      && plannerBlockMinutes(b) > nowMinutes && plannerBlockMinutes(b) < target);
-    blocks.forEach(b => { if (plannerBlockMinutes(b) <= nowMinutes) b.executedDate = todayStr; });
-    // If this slot's own start time is still ahead and nothing else is scheduled
-    // before it, reaching it later would only re-apply the same slot, so skip that.
-    // If another slot starts in between, this one runs again at its own time.
-    if (!laterSlotFirst) block.executedDate = todayStr;
-
-    executeDayPlanBlock(block, true);
-    localStorage.setItem('gamewall_day_planner', JSON.stringify(state.dayPlanner));
+    saveDayPlanner(); // the wall must have this version of the plan first
+    if (!wallRunsPlanner()) {
+      showToast('Wall software needs an update', 'This wall is running older software that cannot run the Day Planner.', false, 9000);
+      return;
+    }
+    sendCommand({ action: 'plannerActivate', blockId: ensurePlannerBlockId(block) });
   }
 
   // Accepts a pasted link; only normal http/https addresses are allowed.
@@ -2360,25 +2572,6 @@
       if (!u.hostname.includes('.') && u.hostname !== 'localhost') return null;
       return u.href;
     } catch (_) { return null; }
-  }
-
-  function plannerLinkGame(rule) {
-    const url = normalizePlannerLink(rule.value);
-    if (!url) return null;
-    let host = '';
-    try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (_) {}
-    let h = 0;
-    for (let c = 0; c < url.length; c++) h = (h * 31 + url.charCodeAt(c)) | 0;
-    return {
-      id: 'planner-link-' + (h >>> 0).toString(36),
-      homeTeam: rule.label || host || 'Stream',
-      awayTeam: '',
-      state: 'pre',
-      statusDetail: '',
-      network: 'Custom',
-      watchUrl: url,
-      custom: true,
-    };
   }
 
   function getLayoutScreenCount(layoutStr) {
@@ -2416,8 +2609,7 @@
           { type: 'auto', value: '' },
           { type: 'auto', value: '' },
           { type: 'auto', value: '' }
-        ],
-        executedDate: null
+        ]
       });
       renderPlannerBlocksList();
     });
@@ -2461,8 +2653,7 @@
           { type: 'auto', value: '' },
           { type: 'auto', value: '' },
           { type: 'auto', value: '' }
-        ],
-        executedDate: null
+        ]
       },
       {
         id: 'block-afternoon',
@@ -2474,8 +2665,7 @@
           { type: 'auto', value: '' },
           { type: 'auto', value: '' },
           { type: 'auto', value: '' }
-        ],
-        executedDate: null
+        ]
       },
       {
         id: 'block-primetime',
@@ -2488,8 +2678,7 @@
           { type: 'auto', value: '' },
           { type: 'auto', value: '' },
           { type: 'auto', value: '' }
-        ],
-        executedDate: null
+        ]
       },
       {
         id: 'block-latenight',
@@ -2499,8 +2688,7 @@
         slotRules: [
           { type: 'auto', value: '' },
           { type: 'auto', value: '' }
-        ],
-        executedDate: null
+        ]
       }
     ];
 
@@ -2519,7 +2707,7 @@
     if (el.plannerOtGraceMinutes) state.dayPlanner.otGraceMinutes = parseInt(el.plannerOtGraceMinutes.value, 10) || 20;
     if (el.plannerManualOverridePrecedence) state.dayPlanner.manualOverridePrecedence = el.plannerManualOverridePrecedence.value;
     if (el.plannerMissingGameFallback) state.dayPlanner.missingGameFallback = el.plannerMissingGameFallback.value;
-    localStorage.setItem('gamewall_day_planner', JSON.stringify(state.dayPlanner));
+    saveShared('dayPlanner');
   }
 
   if (el.dayPlannerSaveCloseBtn) {
@@ -2533,286 +2721,6 @@
 
   if (el.dayPlannerBtn) el.dayPlannerBtn.addEventListener('click', openDayPlanner);
   if (el.dayPlannerCloseBtn) el.dayPlannerCloseBtn.addEventListener('click', closeDayPlanner);
-
-  // ---------------- Day Planner & Auto-Switch Automation Loop ----------------
-  function dayPlannerTick() {
-    // 1. Evaluate auto-switch for completed games
-    if (state.dayPlanner && state.dayPlanner.autoSwitchCompleted !== false) {
-      checkAutoSwitchFinishedGames();
-    }
-
-    // 2. Evaluate audio focus
-    if (state.dayPlanner && state.dayPlanner.audioFocus) {
-      checkAudioFocus();
-    }
-
-    // 3. Evaluate Timeline Block Execution
-    if (!state.dayPlanner || !state.dayPlanner.enabled || !state.dayPlanner.blocks || !state.dayPlanner.blocks.length) {
-      return;
-    }
-
-    const now = new Date();
-    const todayStr = now.toDateString();
-    const currentMinutes = now.getHours() * 60 + now.getMinutes();
-
-    const readyBlocks = state.dayPlanner.blocks.filter(b => {
-      if (b.executedDate === todayStr) return false;
-      const [bh, bm] = (b.time || '00:00').split(':').map(Number);
-      const bMinutes = bh * 60 + (bm || 0);
-      return currentMinutes >= bMinutes;
-    });
-
-    if (!readyBlocks.length) return;
-
-    readyBlocks.sort((a, b) => {
-      const [ah, am] = (a.time || '00:00').split(':').map(Number);
-      const [bh, bm] = (b.time || '00:00').split(':').map(Number);
-      return (ah * 60 + (am || 0)) - (bh * 60 + (bm || 0));
-    });
-
-    const activeBlock = readyBlocks[readyBlocks.length - 1];
-
-    // Check overtime / close game delay policies (§6)
-    const otPolicy = state.dayPlanner.otPolicy || (state.dayPlanner.otDelay !== false ? 'wait' : 'cutover');
-    if (otPolicy !== 'cutover') {
-      const hasCloseLiveGame = state.slots.some(slot => {
-        if (!slot.lastGame || slot.lastGame.state !== 'in') return false;
-        const diff = Math.abs((slot.lastGame.homeScore ?? 0) - (slot.lastGame.awayScore ?? 0));
-        const status = (slot.lastGame.statusDetail || '').toLowerCase();
-        return status.includes('ot') || (status.includes('4th') && diff <= 8);
-      });
-
-      if (hasCloseLiveGame) {
-        const [ah, am] = (activeBlock.time || '00:00').split(':').map(Number);
-        const blockMinutes = ah * 60 + (am || 0);
-        const elapsed = currentMinutes - blockMinutes;
-        const graceMinutes = state.dayPlanner.otGraceMinutes ?? 20;
-
-        if (otPolicy === 'wait') {
-          return; // Hold slate transition until OT finishes
-        } else if (otPolicy === 'grace') {
-          if (elapsed < graceMinutes) {
-            return; // Hold slate transition within grace period
-          }
-          // Grace exceeded -> fall through to execute block
-        }
-      }
-    }
-
-    executeDayPlanBlock(activeBlock);
-    readyBlocks.forEach(b => { b.executedDate = todayStr; });
-    localStorage.setItem('gamewall_day_planner', JSON.stringify(state.dayPlanner));
-  }
-
-  function executeDayPlanBlock(block, manual = false) {
-    const before = snapshotWallState();
-    showToast(
-      manual ? 'Time Slot Activated' : 'Day Planner Slate Change',
-      manual
-        ? `"${block.name || 'Time slot'}" (${block.time}) is now on the wall.${state.dayPlanner.enabled ? ' The planner picks up again at the next scheduled slot.' : ''}`
-        : `Transitioning to "${block.name || 'Next Slate'}" (${block.time}).`,
-      true, 8000);
-    state.dayPlanner.activeBlock = { id: ensurePlannerBlockId(block), at: Date.now(), manual };
-
-    // Apply layout
-    if (block.layout && block.layout.startsWith('custom:')) {
-      const name = block.layout.replace('custom:', '');
-      const rects = state.customLayoutPresets[name];
-      if (rects) {
-        state.layout = 'custom';
-        state.customLayoutRects = rects;
-        sendCommand({ action: 'layout', layout: 'custom', rects });
-      }
-    } else if (PRESET_RECTS[block.layout]) {
-      state.layout = block.layout;
-      [...el.layoutPicker.children].forEach(b => b.classList.toggle('active', b.dataset.layout === block.layout));
-      if (el.customLayoutBtn) el.customLayoutBtn.classList.remove('active');
-      sendCommand({ action: 'layout', layout: block.layout });
-    } else {
-      state.layout = block.layout;
-      sendCommand({ action: 'layout', layout: block.layout });
-    }
-
-    const visibleCount = getLayoutScreenCount(block.layout);
-    const assignedIds = new Set();
-    const fallback = state.dayPlanner.missingGameFallback || 'autoSubstitute';
-    const manualPrecedence = state.dayPlanner.manualOverridePrecedence || 'keepUntilNextBlock';
-
-    // Pass 1: 'keep' rules and manual override protection
-    for (let i = 0; i < visibleCount; i++) {
-      const rule = block.slotRules?.[i];
-      if ((rule && rule.type === 'keep') || (manualPrecedence === 'protectUserAssigned' && state.slots[i].manuallyAssigned)) {
-        if (state.slots[i].lastGame) {
-          assignedIds.add(state.slots[i].lastGame.id);
-        }
-      }
-    }
-
-    // Pass 2: pinned, team, sport, network
-    for (let i = 0; i < visibleCount; i++) {
-      const rule = block.slotRules?.[i];
-      if (!rule || rule.type === 'keep') continue;
-      if (manualPrecedence === 'protectUserAssigned' && state.slots[i].manuallyAssigned) continue;
-
-      let candidate = null;
-      if (rule.type === 'link') {
-        const linkGame = plannerLinkGame(rule);
-        if (linkGame) {
-          assignGameToSlot(linkGame, i, false);
-          assignedIds.add(linkGame.id);
-        } else if (fallback === 'blank') {
-          closeSlot(i);
-        }
-        continue;
-      }
-      if (rule.type === 'pinned') {
-        candidate = state.schedule.find(g => isPinnedGame(g) && !assignedIds.has(g.id));
-      } else if (rule.type === 'team' && rule.value) {
-        const val = rule.value.toLowerCase();
-        candidate = state.schedule.find(g => gameTeams(g).some(t => t.toLowerCase().includes(val)) && !assignedIds.has(g.id));
-      } else if (rule.type === 'sport' && rule.value) {
-        const sport = rule.value.toLowerCase();
-        candidate = state.schedule
-          .filter(g => (g.sport || 'football') === sport && !assignedIds.has(g.id))
-          .sort((a, b) => rankGame(b) - rankGame(a))[0];
-      } else if (rule.type === 'network' && rule.value) {
-        const net = rule.value.toLowerCase();
-        candidate = state.schedule.find(g => (g.network || '').toLowerCase().includes(net) && !assignedIds.has(g.id));
-      }
-
-      if (candidate) {
-        assignGameToSlot(candidate, i, false);
-        assignedIds.add(candidate.id);
-      } else {
-        if (fallback === 'blank') {
-          closeSlot(i);
-        } else if (fallback === 'keepCurrent') {
-          if (state.slots[i].lastGame) assignedIds.add(state.slots[i].lastGame.id);
-        }
-      }
-    }
-
-    // Pass 3: auto-fill remaining slots
-    if (fallback === 'autoSubstitute') {
-      const topRemaining = [...state.customGames, ...state.schedule]
-        .filter(g => !assignedIds.has(g.id))
-        .sort((a, b) => rankGame(b) - rankGame(a));
-
-      let candidateIdx = 0;
-      for (let i = 0; i < visibleCount; i++) {
-        const rule = block.slotRules?.[i];
-        if (rule && rule.type === 'keep' && state.slots[i].label) continue;
-        if (manualPrecedence === 'protectUserAssigned' && state.slots[i].manuallyAssigned) continue;
-        if (state.slots[i].lastGame && assignedIds.has(state.slots[i].lastGame.id)) continue;
-
-        if (candidateIdx < topRemaining.length) {
-          const nextGame = topRemaining[candidateIdx++];
-          assignGameToSlot(nextGame, i, false);
-          assignedIds.add(nextGame.id);
-        }
-      }
-    }
-
-    renderSlots();
-    refreshPlannerActiveMarks();
-    recordAction('dayPlannerSlate', `Day Planner: ${manual ? 'Activated' : 'Applied'} "${block.name || 'Slate'}" (${block.time})${manual ? ' manually' : ''}`, before);
-  }
-
-  function checkAutoSwitchFinishedGames() {
-    const visibleCount = state.layout === 'custom'
-      ? (state.customLayoutRects?.length ?? 4)
-      : (LAYOUT_VISIBLE_COUNT[state.layout] ?? 4);
-
-    const assignedIds = new Set(state.slots.map(s => s.lastGame?.id).filter(Boolean));
-
-    for (let i = 0; i < visibleCount; i++) {
-      const slot = state.slots[i];
-      if (!slot.label || !slot.lastGame || slot.lastGame.custom) continue;
-
-      const liveGame = state.schedule.find(g => g.id === slot.lastGame.id);
-      if (!liveGame) continue;
-
-      slot.lastGame.state = liveGame.state;
-      slot.lastGame.statusDetail = liveGame.statusDetail;
-      slot.lastGame.homeScore = liveGame.homeScore;
-      slot.lastGame.awayScore = liveGame.awayScore;
-
-      if (liveGame.state === 'post' || (liveGame.statusDetail || '').toLowerCase().startsWith('final')) {
-        if (!slot.lastGame.endedAt) slot.lastGame.endedAt = Date.now();
-        if (state.dayPlanner && state.dayPlanner.protectPinned && isPinnedGame(liveGame)) {
-          continue;
-        }
-
-        const candidate = [...state.customGames, ...state.schedule]
-          .filter(g => !assignedIds.has(g.id) && g.state !== 'post')
-          .sort((a, b) => rankGame(b) - rankGame(a))[0];
-
-        if (candidate) {
-          const before = snapshotWallState();
-          const oldLabel = slot.label;
-          assignGameToSlot(candidate, i, false);
-          assignedIds.add(candidate.id);
-          showToast(
-            'Game Ended — Auto-Switched',
-            `Screen ${i + 1}: Replaced completed "${oldLabel}" with "${slot.label}".`,
-            true,
-            8000
-          );
-          recordAction('autoSwitch', `Auto-Switched: Replaced completed "${oldLabel}" on Screen ${i + 1}`, before);
-        }
-      }
-    }
-  }
-
-  function checkAutoClearFinishedGames() {
-    const now = Date.now();
-    const AUTO_CLEAR_MS = 60 * 60 * 1000; // 60 minutes
-    for (let i = 0; i < state.slots.length; i++) {
-      const slot = state.slots[i];
-      if (!slot.label && slot.lastGame) {
-        if (slot.lastGame.state === 'post' && !slot.lastGame.endedAt) {
-          slot.lastGame.endedAt = now;
-        }
-        if (slot.lastGame.endedAt && (now - slot.lastGame.endedAt >= AUTO_CLEAR_MS)) {
-          clearSlot(i, true);
-        }
-      }
-    }
-  }
-
-  function checkAudioFocus() {
-    const visibleCount = state.layout === 'custom'
-      ? (state.customLayoutRects?.length ?? 4)
-      : (LAYOUT_VISIBLE_COUNT[state.layout] ?? 4);
-
-    let closestSlot = -1;
-    let minDiff = 999;
-
-    for (let i = 0; i < visibleCount; i++) {
-      const slot = state.slots[i];
-      if (!slot.lastGame || slot.lastGame.state !== 'in') continue;
-      const status = (slot.lastGame.statusDetail || '').toLowerCase();
-      if (status.includes('ot') || status.includes('4th')) {
-        const diff = Math.abs((slot.lastGame.homeScore ?? 0) - (slot.lastGame.awayScore ?? 0));
-        if (diff < minDiff) {
-          minDiff = diff;
-          closestSlot = i;
-        }
-      }
-    }
-
-    if (closestSlot >= 0 && state.slots[closestSlot].muted) {
-      state.slots.forEach((s, idx) => {
-        const shouldMute = idx !== closestSlot;
-        if (s.muted !== shouldMute) {
-          s.muted = shouldMute;
-          sendCommand({ action: 'mute', slot: idx, muted: shouldMute });
-        }
-      });
-      renderSlots();
-      showToast('Audio Focus Auto-Switched', `Unmuted Screen ${closestSlot + 1} (${state.slots[closestSlot].label}) in close 4th quarter.`);
-    }
-  }
 
   function renderTicker() {
     const filtered = state.schedule;
@@ -2840,11 +2748,7 @@
   loadNetworks();
   loadSchedule();
   updatePlannerBadge();
-  dayPlannerTick();
-  checkAutoClearFinishedGames();
   setInterval(loadSchedule, 30000);
-  setInterval(dayPlannerTick, 12000);
-  setInterval(checkAutoClearFinishedGames, 60000);
 
   // ---------------- API for the phone screen (mobile.js) ----------------
   // The phone UI is a different presentation of the same remote: it calls these
@@ -2921,13 +2825,13 @@
     savePreset(name) {
       if (!name?.trim()) return;
       state.presets[name.trim()] = snapshotSlots();
-      localStorage.setItem('gamewall_presets', JSON.stringify(state.presets));
+      saveShared('presets');
       renderPresetPicker();
       notifyChange();
     },
     deletePreset(name) {
       delete state.presets[name];
-      localStorage.setItem('gamewall_presets', JSON.stringify(state.presets));
+      saveShared('presets');
       renderPresetPicker();
       notifyChange();
     },

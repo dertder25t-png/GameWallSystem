@@ -114,6 +114,10 @@
         render();
         if (handlers && handlers.onMessage) handlers.onMessage(payload);
       })
+      // Shared settings changed on another phone (sent by the relay, not the laptop).
+      .on('broadcast', { event: 'shared' }, ({ payload }) => {
+        if (handlers && handlers.onMessage) handlers.onMessage(payload);
+      })
       .on('presence', { event: 'sync' }, () => {
         const presence = channel ? channel.presenceState() : {};
         agentOnline = Object.values(presence).some(list => (list || []).some(p => p && p.role === 'agent'));
@@ -158,6 +162,28 @@
       return;
     }
     enqueue(cmd);
+  }
+
+  // ------------------------------------------------------------ shared settings
+  // The Day Planner, saved layouts, presets and so on live in one cloud copy per wall,
+  // so every paired device sees the same ones even while the wall computer is off.
+
+  function sharedGet() {
+    if (!pairing) return Promise.reject(new Error('Not paired'));
+    return relay({ op: 'shared_get', deviceId: pairing.deviceId, token: pairing.token }).then(result => result.doc || {});
+  }
+
+  // Goes through the same queue as commands, so "save the plan, then activate this
+  // time slot" reaches the wall in that order. Resolves with the saved entries.
+  function sharedSet(patch) {
+    if (!pairing) return Promise.reject(new Error('Not paired'));
+    const current = pairing;
+    const result = sendChain.then(() => relay({ op: 'shared_set', deviceId: current.deviceId, token: current.token, patch }));
+    sendChain = result.catch(err => {
+      lastError = `Couldn't save your changes: ${err.message}`;
+      render();
+    });
+    return result.then(data => data.entries || {});
   }
 
   // Commands go out one at a time so the laptop sees them in the order you tapped.
@@ -297,7 +323,7 @@
         <button type="button" class="btn-secondary" data-cloud="identify" title="Show this laptop's name on the wall">Identify</button>
         <button type="button" class="btn-secondary" data-cloud="unpair">Unpair</button>
       </div>
-      ${!online && subscribed ? '<p class="cloud-hint">Laptop offline. Open the lid and plug it in; GameWall starts with Windows and reconnects on its own.</p>' : ''}
+      ${!online && subscribed ? '<p class="cloud-hint">Wall computer offline. Turn it on; GameWall starts when you sign in and reconnects on its own. Your Day Planner and layouts are still saved and can be edited meanwhile.</p>' : ''}
       ${lastError ? `<p class="cloud-error" role="alert">${esc(lastError)}</p>` : ''}`;
     bar.querySelector('[data-cloud="identify"]').addEventListener('click', () => send({ action: 'identify' }));
     bar.querySelector('[data-cloud="unpair"]').addEventListener('click', unpair);
@@ -352,9 +378,12 @@
       render();
     },
     send,
+    sharedGet,
+    sharedSet,
     isPaired: () => !!pairing,
     getStatus: () => ({
       paired: !!pairing,
+      deviceId: pairing ? pairing.deviceId : '',
       deviceName: pairing ? pairing.deviceName || 'GameWall laptop' : '',
       online: agentOnline,
       connecting: !!pairing && !subscribed,

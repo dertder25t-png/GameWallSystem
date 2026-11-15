@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+  <title>Location for streaming services</title>
+  <style>
+    html, body { margin: 0; background: #14161a; color: #e9ecf1; font: 15px/1.5 system-ui, sans-serif; }
+    main { padding: 24px 28px; }
+    h1 { font-size: 12px; letter-spacing: 0.08em; color: #8b93a1; margin: 0 0 8px; font-weight: 600; }
+    p { margin: 0 0 12px; color: #b9c0cc; }
+    #now { color: #e9ecf1; font-weight: 600; }
+    label { display: flex; gap: 10px; align-items: flex-start; margin: 10px 0; cursor: pointer; }
+    label span small { display: block; color: #8b93a1; }
+    input[type=text] {
+      width: 100%; box-sizing: border-box; margin-top: 6px; padding: 7px 9px; border-radius: 6px;
+      border: 1px solid #343a45; background: #0e1014; color: inherit; font: inherit;
+    }
+    #error { color: #ff8a65; min-height: 1.5em; margin: 8px 0 0; }
+    .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 16px; }
+    button {
+      font: inherit; padding: 8px 18px; border-radius: 6px; border: 1px solid #343a45;
+      background: #20242b; color: inherit; cursor: pointer;
+    }
+    button:hover { background: #2a2f38; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    button.primary { background: #2f6fed; border-color: #2f6fed; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>LOCATION FOR STREAMING SERVICES</h1>
+    <p>Live TV services (YouTube TV, Hulu + Live TV, Fubo…) check where you are before they play local channels. Every screen on the wall reports this location. It stays on this computer.</p>
+    <p>Now: <span id="now">…</span></p>
+
+    <label><input type="radio" name="mode" value="auto">
+      <span>Find it automatically<small>Uses this computer's location service. Accurate to about a city.</small></span></label>
+    <label><input type="radio" name="mode" value="manual">
+      <span>Use this location<small>Paste coordinates like 33.7490, -84.3880, or a Google Maps link to your home.</small>
+        <input type="text" id="coords" placeholder="33.7490, -84.3880" autocomplete="off"></span></label>
+    <label><input type="radio" name="mode" value="off">
+      <span>Off<small>Pages are told location isn't allowed. Services that need it won't play.</small></span></label>
+
+    <p id="error" role="alert"></p>
+    <div class="actions">
+      <button id="cancel" type="button">Cancel</button>
+      <button id="save" type="button" class="primary">Save</button>
+    </div>
+  </main>
+  <script src="location.js"></script>
+</body>
+</html>

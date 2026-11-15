@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+  <style>
+    html, body { margin: 0; background: transparent; overflow: hidden; }
+    #box {
+      display: inline-block; max-width: 100%; box-sizing: border-box;
+      background: rgba(0, 0, 0, 0.8); border-radius: 6px; padding: 6px 10px;
+      font: 13px/1.4 ui-monospace, "DejaVu Sans Mono", Consolas, monospace; color: #fff;
+    }
+    #box.warn { color: #ffa500; }
+    #box.error { color: #ff4500; }
+    #box.big { font-size: 28px; }
+  </style>
+</head>
+<body>
+  <div id="box"></div>
+  <script>
+    window.setMessage = (message, level, big) => {
+      const box = document.getElementById('box');
+      box.textContent = message;
+      box.className = [level === 'warn' || level === 'error' ? level : '', big ? 'big' : ''].join(' ').trim();
+    };
+  </script>
+</body>
+</html>

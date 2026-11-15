@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+  <title>Pair your phone with GameWall</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #14161a; color: #e9ecf1; font: 15px/1.5 system-ui, sans-serif; }
+    main { padding: 26px 30px; }
+    .eyebrow { font-size: 12px; letter-spacing: 0.08em; color: #8b93a1; margin: 0 0 6px; }
+    #welcome { color: #b9c0cc; margin: 0 0 14px; }
+    #welcome:empty { display: none; }
+    #code {
+      font: 600 56px/1.2 ui-monospace, "DejaVu Sans Mono", Consolas, monospace;
+      letter-spacing: 0.06em; margin: 14px 0 6px; font-variant-numeric: tabular-nums;
+    }
+    #hint { color: #8b93a1; min-height: 1.5em; margin: 0; }
+    #status { color: #57d08a; min-height: 1.5em; margin: 6px 0 0; }
+    .actions { display: flex; gap: 10px; margin-top: 20px; }
+    button {
+      font: inherit; padding: 8px 18px; border-radius: 6px; border: 1px solid #343a45;
+      background: #20242b; color: inherit; cursor: pointer;
+    }
+    button:hover { background: #2a2f38; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    button.primary { background: #2f6fed; border-color: #2f6fed; }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="eyebrow">PAIR YOUR PHONE</p>
+    <p id="welcome"></p>
+    <p>On your phone, open GameDay → Wall, then enter:</p>
+    <div id="code" aria-live="polite">······</div>
+    <p id="hint">Getting a code…</p>
+    <p id="status" role="status"></p>
+    <div class="actions">
+      <button id="newCode" type="button">New code</button>
+      <button id="done" type="button" class="primary">Done</button>
+    </div>
+  </main>
+  <script src="pair.js"></script>
+</body>
+</html>

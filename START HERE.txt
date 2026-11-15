@@ -1,3 +1,11 @@
+LINUX (Nov 2026): the wall software now runs on Linux.
+  Open a terminal in this folder and run:   ./gamewall.sh
+  First run: installs what it needs (about a minute), shows a 6-digit code to pair
+  your phone (GameDay -> Wall), and sets GameWall to start quietly at sign-in.
+  After that it is in your application menu and tray. Details, and the one extra
+  step needed for Hulu / YouTube TV / ESPN streams: GameWallHost/README.md
+  Everything below this line describes the older Windows-only version.
+
 ALPHA (Sept 2026): read ALPHA-GUIDE.md first. It covers pairing your phone,
 the new GameDay Wall tab, and deploying it.
 

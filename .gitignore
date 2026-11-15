@@ -7,3 +7,6 @@ dist/
 .vs/
 *.user
 *.suo
+
+# Node packages (GameWallHost)
+node_modules/

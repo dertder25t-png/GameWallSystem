@@ -21,15 +21,24 @@ const CORS = {
   'Access-Control-Allow-Headers': 'content-type, apikey, authorization, x-client-info',
 };
 
-const MAX_BODY = 256 * 1024;
+const MAX_BODY = 1024 * 1024;
 const CODE_TTL_MIN = 10;
 
 // Every action the Display Host understands. Anything else is rejected here.
 const ALLOWED_ACTIONS = new Set([
   'navigate', 'mute', 'volume', 'close', 'clear', 'closeAll', 'layout', 'test',
   'displays', 'monitor', 'hello', 'wallState', 'restoreSnapshot', 'applyWallState',
-  'syncSlot', 'endSession', 'identify',
+  'syncSlot', 'endSession', 'identify', 'plannerActivate',
 ]);
+
+// Settings shared by every device paired with a wall (see wall_shared). Phones may
+// write the first set; plannerRuntime is written only by the wall itself.
+const REMOTE_SHARED_KEYS = new Set([
+  'dayPlanner', 'customLayouts', 'presets', 'pinnedTeams', 'customGames',
+  'subscriptions', 'customServices', 'signedInServices', 'lastScreenByTeam',
+]);
+const HOST_SHARED_KEYS = new Set(['plannerRuntime']);
+const MAX_SHARED_ENTRY = 128 * 1024;
 
 class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -155,6 +164,8 @@ export function validateCommand(cmd: unknown): Record<string, unknown> {
   if (c.slot != null && (!Number.isInteger(c.slot) || (c.slot as number) < 0 || (c.slot as number) > 7))
     throw new HttpError(400, 'Slot must be 0-7');
   checkUrl(c.url, 'url');
+  if (c.blockId != null && (typeof c.blockId !== 'string' || c.blockId.length > 100))
+    throw new HttpError(400, 'Bad time slot id');
   const snapshot = c.snapshot as { slots?: unknown } | undefined;
   if (snapshot && Array.isArray(snapshot.slots)) {
     for (const s of snapshot.slots as Record<string, unknown>[]) {
@@ -163,6 +174,42 @@ export function validateCommand(cmd: unknown): Record<string, unknown> {
     }
   }
   return c;
+}
+
+type SharedDoc = Record<string, { v: unknown; t: number }>;
+
+// A phone sends plain values ({ key: value }); the server stamps the time.
+export function sharedValues(input: unknown): Record<string, { v: unknown }> {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400, 'Settings must be an object');
+  const out: Record<string, { v: unknown }> = {};
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (!REMOTE_SHARED_KEYS.has(key)) continue;
+    if (JSON.stringify(value ?? null).length > MAX_SHARED_ENTRY) throw new HttpError(413, `"${key}" is too large to sync`);
+    out[key] = { v: value ?? null };
+  }
+  if (!Object.keys(out).length) throw new HttpError(400, 'Nothing to save');
+  return out;
+}
+
+// The wall sends entries with its own change times ({ key: { v, t } }).
+export function sharedEntries(input: unknown, now = Date.now()): SharedDoc {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400, 'Settings must be an object');
+  const out: SharedDoc = {};
+  for (const [key, raw] of Object.entries(input as Record<string, unknown>)) {
+    if (!REMOTE_SHARED_KEYS.has(key) && !HOST_SHARED_KEYS.has(key)) continue;
+    const entry = raw as { v?: unknown; t?: unknown } | null;
+    if (!entry || typeof entry !== 'object' || typeof entry.t !== 'number' || !Number.isFinite(entry.t) || entry.t <= 0) continue;
+    if (JSON.stringify(entry.v ?? null).length > MAX_SHARED_ENTRY) throw new HttpError(413, `"${key}" is too large to sync`);
+    // A wall with a wrong clock must not be able to block every later change.
+    out[key] = { v: entry.v ?? null, t: Math.min(Math.trunc(entry.t), now + 5 * 60000) };
+  }
+  return out;
+}
+
+async function sharedMerge(deviceId: string, patch: Record<string, unknown>, stamp: boolean): Promise<SharedDoc> {
+  const { data, error } = await db.rpc('wall_shared_merge', { p_device: deviceId, p_patch: patch, p_stamp: stamp });
+  if (error) throw error;
+  return (data ?? {}) as SharedDoc;
 }
 
 async function handle(req: Request, body: Record<string, unknown>) {
@@ -219,7 +266,32 @@ async function handle(req: Request, body: Record<string, unknown>) {
       return { ok: true };
     }
 
+    case 'shared_sync': {
+      // Two-way merge of the wall's copy with the cloud copy; newest change per setting wins.
+      const device = await authDevice(body);
+      return { doc: await sharedMerge(device.id, sharedEntries(body.doc), false) };
+    }
+
     // ---- phone ----
+    case 'shared_get': {
+      const { device } = await authController(body);
+      const { data, error } = await db.from('wall_shared').select('data').eq('device_id', device.id).maybeSingle();
+      if (error) throw error;
+      return { doc: data?.data ?? {} };
+    }
+    case 'shared_set': {
+      const values = sharedValues(body.patch);
+      const { device, controller } = await authController(body);
+      const doc = await sharedMerge(device.id, values, true);
+      const entries: SharedDoc = {};
+      for (const key of Object.keys(values)) if (doc[key]) entries[key] = doc[key];
+      // Tell this wall's other phones, and the wall itself (missed if it is off; it
+      // catches up with shared_sync when it next connects).
+      await broadcast(device.state_topic, 'shared', { type: 'shared', patch: entries }).catch(() => {});
+      await sendSigned(device, { action: 'sharedPatch', patch: entries, from: controller.name }).catch(() => {});
+      await db.from('wall_controllers').update({ last_used: new Date().toISOString() }).eq('id', controller.id);
+      return { entries };
+    }
     case 'claim': {
       await rateLimit(`claim:${ip}`, 10, 600);
       const code = String(body.code ?? '').replace(/\D/g, '');
