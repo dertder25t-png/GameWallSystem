@@ -23,6 +23,41 @@ const ALLOWED_PERMISSIONS = new Set(['fullscreen', 'clipboard-sanitized-write'])
 // Streaming services that check where you are (local channels, blackouts) ask for this.
 // It is allowed only while the wall has a location to give (see setLocation).
 const LOCATION_PERMISSION = 'geolocation';
+// Console errors worth keeping: they usually say why a video stopped (decoder, DRM licence).
+const PLAYBACK_CONSOLE = /drm|widevine|licen[cs]e|\beme\b|keysystem|decod|pipeline|playback|media ?error|RUNUNK/i;
+const CONSOLE_LOG_LIMIT = 20; // per screen per page load, so a chatty page can't flood the log
+// Runs in each screen's page on every watchdog check. It reports the page state and any
+// player error: the <video> element's own error (Chromium names the cause, for example
+// PIPELINE_ERROR_DECODE or a decrypt error) or an error box drawn by the streaming site.
+// The page text is read only when the video isn't playing, so playing screens stay cheap.
+const PLAYER_CHECK_SCRIPT = `(() => {
+  if (!window.__gwVideoErrors) {
+    window.__gwVideoErrors = [];
+    document.addEventListener('error', e => {
+      const t = e.target;
+      if (t && t.tagName === 'VIDEO' && t.error && t.__gwSeen !== t.error) {
+        t.__gwSeen = t.error;
+        window.__gwVideoErrors.push('video error ' + t.error.code + ': ' + (t.error.message || '(no message)'));
+      }
+    }, true);
+  }
+  const result = { ready: document.readyState, errors: window.__gwVideoErrors.splice(0), shown: null };
+  const v = document.querySelector('video');
+  if (v && v.error && v.__gwSeen !== v.error) {
+    v.__gwSeen = v.error;
+    result.errors.push('video error ' + v.error.code + ': ' + (v.error.message || '(no message)'));
+  }
+  if (!v || v.paused || v.ended || v.error) {
+    const text = (document.body && document.body.innerText) || '';
+    const box = text.match(/Error playing video|We encountered an error playing/i);
+    if (box) {
+      const code = text.match(/Error Code:\\s*([A-Z0-9_-]+)/i);
+      const id = text.match(/Unique Error ID:\\s*([A-F0-9-]+)/i);
+      result.shown = box[0] + (code ? ' (code ' + code[1] + ')' : '') + (id ? ' id ' + id[1] : '');
+    }
+  }
+  return result;
+})()`;
 
 class WallWindow {
   constructor({ windowed = false } = {}) {
@@ -38,6 +73,10 @@ class WallWindow {
     this.keepAwakeId = null;
     this.quitting = false;
     this.onKey = () => {};
+    /** Set by main.js: writes a line to errors.log. */
+    this.log = () => {};
+    /** slot -> the player error last logged, so one stuck error box is logged once. */
+    this.lastPlayerError = new Map();
     this.sessionReady = false;
     this.moveGeneration = 0;
     /** { latitude, longitude, accuracy } every screen reports, or null (location refused). */
@@ -251,6 +290,7 @@ class WallWindow {
         if (details.reason !== 'clean-exit') this.core?.onSlotFailed(slot);
       });
       wc.on('unresponsive', () => this.core?.onSlotFailed(slot));
+      this.watchConsole(slot, wc);
       this.watchLocation(wc);
       // Sign-in pop-ups (TV-provider logins) open as small windows sharing the same login.
       wc.setWindowOpenHandler(({ url: target }) => {
@@ -277,6 +317,7 @@ class WallWindow {
     const view = this.views.get(slot);
     if (!view) return;
     this.views.delete(slot);
+    this.lastPlayerError.delete(slot);
     view.webContents.removeAllListeners();
     try { this.window?.contentView.removeChildView(view); } catch (_) {}
     try { view.webContents.close({ waitForBeforeUnload: false }); } catch (_) {}
@@ -299,9 +340,40 @@ class WallWindow {
     if (!wc || wc.isDestroyed() || wc.isCrashed()) return Promise.resolve(false);
     if (wc.isLoadingMainFrame()) return Promise.resolve(true); // still loading is not a stall
     return Promise.race([
-      wc.executeJavaScript('document.readyState', true).then(Boolean, () => false),
+      wc.executeJavaScript(PLAYER_CHECK_SCRIPT, true).then(r => this.checkPlayer(slot, wc, r), () => false),
       new Promise(resolve => setTimeout(() => resolve(false), PROBE_TIMEOUT_MS)),
     ]);
+  }
+
+  /** Logs a screen's player errors; a screen showing an error box counts as failed. */
+  checkPlayer(slot, wc, result) {
+    if (!result || !result.ready) return false;
+    const where = `Screen ${slot + 1}`;
+    let url = '';
+    try { url = new URL(wc.getURL()).host; } catch (_) { /* no page yet */ }
+    for (const err of result.errors || []) this.log(where, `${url} ${err}`);
+    if (!result.shown) {
+      this.lastPlayerError.delete(slot);
+      return true;
+    }
+    if (this.lastPlayerError.get(slot) !== result.shown) {
+      this.lastPlayerError.set(slot, result.shown);
+      this.log(where, `${url} showed "${result.shown}" - reloading the screen`);
+    }
+    return false;
+  }
+
+  /** Keeps a page's playback-related console errors, which say why a video stopped. */
+  watchConsole(slot, wc) {
+    let count = 0;
+    wc.on('did-start-navigation', (_e, _url, _inPlace, isMainFrame) => { if (isMainFrame) count = 0; });
+    wc.on('console-message', event => {
+      const message = String(event.message || '');
+      if (event.level !== 'error' || !PLAYBACK_CONSOLE.test(message)) return;
+      if (++count > CONSOLE_LOG_LIMIT) return;
+      this.log(`Screen ${slot + 1} console`, message.slice(0, 500)
+        + (count === CONSOLE_LOG_LIMIT ? ' (further console errors on this page not logged)' : ''));
+    });
   }
 
   /** What each screen's main video is doing: size, frames shown and frames dropped. */
@@ -406,4 +478,4 @@ class WallWindow {
   }
 }
 
-module.exports = { WallWindow, PARTITION };
+module.exports = { PLAYER_CHECK_SCRIPT, WallWindow, PARTITION };

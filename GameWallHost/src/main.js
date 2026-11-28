@@ -99,6 +99,7 @@ async function start() {
   const server = new CommandServer();
   const bridge = flag('no-cloud') ? null : new CloudBridge(store);
   const wallWindow = new WallWindow({ windowed: flag('windowed') });
+  wallWindow.log = (where, message) => logError(where, message);
 
   const core = new WallCore(wallWindow, {
     deviceName: settings.deviceName,
@@ -430,6 +431,10 @@ async function start() {
     }
   });
   app.on('second-instance', () => core.ensureVisible());
+  // Logging out, shutting down or a plain `kill` quits for real: without this the wall
+  // window treats the quit like Alt+F4 (ends the session, stays running) and blocks it.
+  app.on('before-quit', () => { wallWindow.quitting = true; });
+  process.on('SIGTERM', () => app.quit());
   app.on('window-all-closed', () => { /* stay in the tray */ });
 
   // Testing: GAMEWALL_PERF_FILE=path writes the performance report there every 10 s.
