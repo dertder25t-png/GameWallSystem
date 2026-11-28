@@ -25,7 +25,12 @@ const ALLOWED_PERMISSIONS = new Set(['fullscreen', 'clipboard-sanitized-write'])
 const LOCATION_PERMISSION = 'geolocation';
 // Console errors worth keeping: they usually say why a video stopped (decoder, DRM licence).
 const PLAYBACK_CONSOLE = /drm|widevine|licen[cs]e|\beme\b|keysystem|decod|pipeline|playback|media ?error|RUNUNK/i;
-const CONSOLE_LOG_LIMIT = 20; // per screen per page load, so a chatty page can't flood the log
+const CONSOLE_LOG_LIMIT = 20;
+// A screen showing a player error box is refreshed where it is (so a live channel stays on
+// that channel, not the saved link such as a TV guide). Waits 1, 2, 4 ... up to 10 min
+// between refreshes while the same screen keeps failing.
+const PLAYER_RETRY_MIN_MS = 60_000;
+const PLAYER_RETRY_MAX_MS = 10 * 60_000; // per screen per page load, so a chatty page can't flood the log
 // Runs in each screen's page on every watchdog check. It reports the page state and any
 // player error: the <video> element's own error (Chromium names the cause, for example
 // PIPELINE_ERROR_DECODE or a decrypt error) or an error box drawn by the streaming site.
@@ -77,6 +82,8 @@ class WallWindow {
     this.log = () => {};
     /** slot -> the player error last logged, so one stuck error box is logged once. */
     this.lastPlayerError = new Map();
+    /** slot -> { at, wait } for refreshing a screen that shows a player error box. */
+    this.playerRetry = new Map();
     this.sessionReady = false;
     this.moveGeneration = 0;
     /** { latitude, longitude, accuracy } every screen reports, or null (location refused). */
@@ -318,6 +325,7 @@ class WallWindow {
     if (!view) return;
     this.views.delete(slot);
     this.lastPlayerError.delete(slot);
+    this.playerRetry.delete(slot);
     view.webContents.removeAllListeners();
     try { this.window?.contentView.removeChildView(view); } catch (_) {}
     try { view.webContents.close({ waitForBeforeUnload: false }); } catch (_) {}
@@ -345,8 +353,8 @@ class WallWindow {
     ]);
   }
 
-  /** Logs a screen's player errors; a screen showing an error box counts as failed. */
-  checkPlayer(slot, wc, result) {
+  /** Logs a screen's player errors and refreshes a screen showing a player error box. */
+  checkPlayer(slot, wc, result, now = Date.now()) {
     if (!result || !result.ready) return false;
     const where = `Screen ${slot + 1}`;
     let url = '';
@@ -358,9 +366,18 @@ class WallWindow {
     }
     if (this.lastPlayerError.get(slot) !== result.shown) {
       this.lastPlayerError.set(slot, result.shown);
-      this.log(where, `${url} showed "${result.shown}" - reloading the screen`);
+      this.log(where, `${url} showed "${result.shown}"`);
     }
-    return false;
+    const retry = this.playerRetry.get(slot);
+    if (!retry || now - retry.at >= retry.wait) {
+      // Healthy for a while since the last refresh: start the waits over.
+      const wait = retry && now - retry.at < retry.wait * 3 ? Math.min(retry.wait * 2, PLAYER_RETRY_MAX_MS) : PLAYER_RETRY_MIN_MS;
+      this.playerRetry.set(slot, { at: now, wait });
+      this.lastPlayerError.delete(slot);
+      this.log(where, `refreshing the page (next try no sooner than ${wait / 60_000} min)`);
+      wc.reload();
+    }
+    return true; // the page answers; refreshing it in place beats reloading the saved link
   }
 
   /** Keeps a page's playback-related console errors, which say why a video stopped. */
