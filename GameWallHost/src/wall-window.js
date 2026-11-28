@@ -99,6 +99,10 @@ class WallWindow {
       this.sessionReady = true;
       // Streaming sites turn away browsers they don't recognise; present as plain Chrome.
       ses.setUserAgent(ses.getUserAgent().replace(/\s(gamewall-host|Electron)\/\S+/gi, ''));
+      // Linux can't decode Dolby audio but this build says it can; see codec-preload.js.
+      if (process.platform === 'linux') {
+        ses.registerPreloadScript({ type: 'frame', id: 'gamewall-codecs', filePath: path.join(__dirname, 'codec-preload.js') });
+      }
       const allowed = permission => ALLOWED_PERMISSIONS.has(permission)
         || (permission === LOCATION_PERMISSION && this.location !== null);
       ses.setPermissionRequestHandler((_wc, permission, done) => done(allowed(permission)));
