@@ -31,4 +31,6 @@ unset CHROME_DESKTOP ELECTRON_PA_APP_NAME
 ozone="${GAMEWALL_OZONE:-}"
 if [ -z "$ozone" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then ozone=wayland; fi
 
-exec node_modules/.bin/electron ${ozone:+--ozone-platform="$ozone"} . "$@"
+# Run the Electron binary itself, not the npm wrapper: the wrapper is a Node process
+# that stays alive (~50 MB) only to relay signals to Electron.
+exec node_modules/electron/dist/electron ${ozone:+--ozone-platform="$ozone"} . "$@"
